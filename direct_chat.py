@@ -8,19 +8,23 @@ import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
+import urllib.error
 import urllib.request
 
 BASE = Path(__file__).resolve().parent
 FEE_CAP = 20_000_000_000_000_000
 RAW = 10**18
 HASH = re.compile(r"0x[0-9a-f]{64}")
-COMMUNITY_ISSUES = (743, 1593, 1608, 1618)
-URL_RE = re.compile(r"https://[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}(?=/|\s|\"|'|\)|,|;|$)")
+COMMUNITY_ISSUES = (1608, 1593, 743, 1618)
+URL_RE = re.compile(r"https://([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.[a-zA-Z]{2,63})(?=[:/?#\s\"`'\)\]>,;]|(?:\.(?=\s|$))|$)")
 NON_MINER_DOMAINS = (
-    "github.com", "githubusercontent.com", "flop.network", "flop.finance",
-    "flopscan.io", "npmjs.com", "huggingface.co", "x.com", "twitter.com",
-    "cloudflare.com", "discord.gg", "discord.com", "t.me", "youtube.com",
-    "youtu.be", "example.com", "example.org", "example.net",
+    "github.com", "githubusercontent.com", "githubassets.com", "githubcopilot.com",
+    "githubstatus.com", "github.blog", "github.io", "github.community", "githubuniverse.com",
+    "amazonaws.com", "flop.network", "flop.finance", "flopscan.io", "npmjs.com",
+    "huggingface.co", "x.com", "twitter.com", "cloudflare.com", "discord.gg",
+    "discord.com", "t.me", "youtube.com", "youtu.be", "chatgpt.com", "openai.com",
+    "w3.org", "schema.org", "shields.io", "opencollective.com",
+    "example.com", "example.org", "example.net",
 )
 SAFE_ERROR_CODES = {
     "DIRECT_RUNTIME_UNSUPPORTED",
@@ -72,37 +76,62 @@ def excluded_miners(path, parse_identity, error):
             pass
     return blocked
 
+def _extract_origins(text, found, seen, limit=25):
+    for match in URL_RE.finditer(text):
+        origin = valid_origin("https://" + match.group(1))
+        if not origin or origin in seen or is_non_miner_host(origin):
+            continue
+        seen.add(origin)
+        host = urlsplit(origin).hostname or "miner"
+        found.append({"name": host.split(".")[0][:80] or host[:80], "endpoint": origin})
+        if len(found) >= limit:
+            return True
+    return False
+
 def fetch_community_endpoints(issues=COMMUNITY_ISSUES, timeout=8):
     found = []
     seen = set()
+    api_limited = False
     for num in issues:
-        for url in (f"https://api.github.com/repos/flop-labs/network/issues/{num}",
-                    f"https://api.github.com/repos/flop-labs/network/issues/{num}/comments?per_page=100"):
+        issue_texts = []
+        if not api_limited:
+            for url in (f"https://api.github.com/repos/flop-labs/network/issues/{num}",
+                        f"https://api.github.com/repos/flop-labs/network/issues/{num}/comments?per_page=100"):
+                try:
+                    req = urllib.request.Request(url, headers={
+                        "User-Agent": "FLOP-DID-Chat/0.3.1",
+                        "Accept": "application/vnd.github+json",
+                    })
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        if getattr(resp, "status", 200) != 200:
+                            continue
+                        data = json.loads(resp.read(512_000).decode("utf-8", errors="replace"))
+                    items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+                    for item in items:
+                        body = item.get("body") if isinstance(item, dict) else None
+                        if isinstance(body, str):
+                            issue_texts.append(body)
+                except urllib.error.HTTPError as err:
+                    if err.code in (403, 429):
+                        api_limited = True
+                        break
+                except Exception:
+                    continue
+        if not issue_texts:
+            # Fallback to the public issue HTML page when the unauthenticated GitHub API is rate-limited.
             try:
-                req = urllib.request.Request(url, headers={
-                    "User-Agent": "FLOP-DID-Chat/0.3.1",
-                    "Accept": "application/vnd.github+json",
-                })
+                req = urllib.request.Request(
+                    f"https://github.com/flop-labs/network/issues/{num}",
+                    headers={"User-Agent": "FLOP-DID-Chat/0.3.1"},
+                )
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    if getattr(resp, "status", 200) != 200:
-                        continue
-                    data = json.loads(resp.read(512_000).decode("utf-8", errors="replace"))
+                    if getattr(resp, "status", 200) == 200:
+                        issue_texts.append(resp.read(1_500_000).decode("utf-8", errors="replace"))
             except Exception:
                 continue
-            items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
-            for item in items:
-                body = item.get("body") if isinstance(item, dict) else None
-                if not isinstance(body, str):
-                    continue
-                for match in URL_RE.findall(body):
-                    origin = valid_origin(match)
-                    if not origin or origin in seen or is_non_miner_host(origin):
-                        continue
-                    seen.add(origin)
-                    host = urlsplit(origin).hostname or "miner"
-                    found.append({"name": host.split(".")[0][:80] or host[:80], "endpoint": origin})
-                    if len(found) >= 25:
-                        return found
+        for body in issue_texts:
+            if _extract_origins(body, found, seen):
+                return found
     return found
 
 def configured_miners(path, parse_identity, error):
