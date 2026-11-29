@@ -6,7 +6,18 @@ const TEXT = {
  keyTypeDid: ["DID Technocore importé (Ed25519)", "Imported Technocore DID (Ed25519)"],
  walletSignatureHelp: ["La signature n’a pas pu être vérifiée. Pour un DID Technocore importé, choisissez l’option Ed25519, puis affichez un nouveau message à signer.", "The signature could not be verified. For an imported Technocore DID, select the Ed25519 option and review a new signing message."],
  route: ["Parcours", "Route"], directSlug: ["Modèle direct (facultatif)", "Direct model (optional)"],
- minersEmpty: ["Ajoutez un mineur dans .local/direct-miners.json puis relancez le chat.", "Configure a miner in .local/direct-miners.json and restart the chat."],
+ minersEmpty: ["Aucun mineur ouvert pour ce modèle. Actualisez les mineurs ou ajoutez une URL dans Réglages.", "No open miner for this model. Scan live miners or add a miner URL in Settings."],
+ directScan: ["Actualiser les mineurs", "Scan live miners"],
+ directScanning: ["Vérification des mineurs en direct…", "Scanning live miners…"],
+ directAddMiner: ["Ajouter un mineur direct (URL HTTPS)", "Add direct miner (HTTPS URL)"],
+ directAddBtn: ["Ajouter", "Add"],
+ directAdded: ["Mineur vérifié et ajouté.", "Miner verified and added."],
+ directReadyCount: ["mineur(s) ouvert(s) pour", "open miner(s) for"],
+ directOtherModels: ["Modèles avec mineurs ouverts :", "Models with open miners:"],
+ directModelMismatch: ["Préparation arrêtée avant envoi : ce mineur ne sert pas le modèle sélectionné. Choisissez un mineur ouvert pour ce modèle.", "Preparation stopped before submission: this miner serves a different model. Pick an open miner for this model."],
+ directMinerInactive: ["Préparation arrêtée avant envoi : mineur inactif ou calibration expirée sur la chaîne.", "Preparation stopped before submission: miner is inactive or calibration expired on-chain."],
+ directInsufficientBalance: ["Préparation arrêtée avant envoi : solde libre Testnet insuffisant pour la réserve et les frais.", "Preparation stopped before submission: insufficient Testnet free balance for escrow and fees."],
+ directFeeExceedsCap: ["Préparation arrêtée avant envoi : frais d’ouverture supérieurs au plafond local.", "Preparation stopped before submission: opening fee exceeds the local cap."],
  fRefresh: ["Vérifier le solde et le faucet", "Check balance and faucet"], fClaim: ["Réclamer +10 FLOP", "Claim +10 FLOP"],
  fBalance: ["Solde libre finalisé", "Finalized free balance"], fRemaining: ["Budget restant", "Remaining budget"],
  fRollover: ["Le prochain crédit exige une dépense réglée.", "The next grant requires one settled spend."],
@@ -140,6 +151,7 @@ const ERRORS = {
  DIRECT_MINER_INVALID: ["Choisissez un mineur distinct du compte client.", "Choose a miner different from the client account."],
  DIRECT_PREVIEW_EXPIRED: ["L’estimation a expiré. Recommencez la préparation.", "The quote expired. Prepare it again."],
  DIRECT_UNAVAILABLE: ["Installez les dépendances Node du mode direct.", "Install the Node dependencies for direct mode."],
+ DIRECT_PROBE_UNAVAILABLE: ["Sonde des mineurs indisponible. Vérifiez la connexion Testnet et réessayez.", "Live miner probe unavailable. Check the Testnet connection and retry."],
  QUOTA_EXHAUSTED: ["Le quota du gateway est épuisé.", "The gateway quota is exhausted."],
 REQUEST_CAP_EXCEEDS_SESSION:["Le plafond par message dépasse votre plafond total. Ajustez les deux valeurs.","Your per-request cap exceeds your total cap. Adjust both values."],
 overloaded:["Capacité FLOP saturée. Aucun nouvel essai automatique.","FLOP is at capacity. No automatic retry."],
@@ -168,13 +180,15 @@ RECEIPTS_INVALID:["Le format des reçus ne correspond pas au contrat attendu. Au
 ED25519_REQUIRED:["Sélectionnez le compte Ed25519 lié à votre DID.","Select the Ed25519 account linked to your DID."]
 };
 let lang = "en", state = null, busy = false, extension = null, challenge = null, accounts = [];
-let directPoll;
+let directPoll, scanBusy = false, autoScanned = false;
 let conversations = [], activeId = null, requestLimit = "0.9", maxTokens = 256;
 const csrf = document.querySelector('meta[name="chat-local"]').content;
 const STORE = "flop-testnet-chat-history-v1";
 const WALLET_SCHEME = "flop-testnet-wallet-scheme:";
 try {
  lang = localStorage.getItem("flop-did-chat-language") || "en";
+ const savedEscrow = localStorage.getItem("flop-did-chat-escrow");
+ if (savedEscrow && /^(?:0|[1-9][0-9]{0,6})(?:\.[0-9]{1,6})?$/.test(savedEscrow)) $("escrow").value = savedEscrow;
  const saved = JSON.parse(localStorage.getItem(STORE) || "null");
  if (saved?.schema === 1 && Array.isArray(saved.conversations)) {
   conversations = saved.conversations.filter(c => typeof c.id === "string" && Array.isArray(c.turns)).slice(-100);
@@ -340,7 +354,9 @@ function renderState(next) {
  }
  if (!select.options.length) select.append(el("option", "", state.models_checked_at ? t("emptyCatalog") : t("noCatalog")));
  else select.value = ($("route").value === "gateway" && state.auth?.model) || ([...select.options].some(o => o.value === selected) ? selected : select.options[0].value);
- $("model-access").textContent = state.auth && $("route").value === "gateway" ? t("oneModel") : "";
+ const directReadyForModel = (state.direct?.live_miners || []).filter(m => m.ready && m.model === selectedModel() && m.address !== state.account?.address);
+ $("model-access").textContent = state.auth && $("route").value === "gateway" ? t("oneModel")
+  : ($("route").value === "direct" && state.direct?.probed_at ? `${directReadyForModel.length} ${t("directReadyCount")} ${selectedModel()}` : "");
  const numbers = metrics(state.requests);
  $("settled").textContent = amount(numbers.settled, lang) + (numbers.unknownSettled ? " + ?" : "") + (numbers.settled !== null ? " FLOP" : "");
  $("settled").title = numbers.settledExactRaw ? rawFlop(numbers.settledExactRaw) + " FLOP" : t("ledgerNotice");
@@ -443,6 +459,7 @@ $("sign-challenge").addEventListener("click", async () => {
   banner(state.connected ? t("connected") : state.gateway_block ? t("directLocalLogin") : t("readinessError"), state.connected ? "success" : "");
   if (state.gateway_block === "ENROLLMENT_UNAVAILABLE") banner(formatError({error:state.gateway_block}));
   void refreshFaucet();
+  if (state.gateway_block && state.direct?.available && !state.direct.probed_at) void discoverMiners(true);
   renderMessages();
  } catch (error) {
   $("wallet-error").textContent = error?.error === "SIGNATURE_INVALID" ? t("walletSignatureHelp") : error?.message || formatError(error);
@@ -492,9 +509,10 @@ $("prompt").addEventListener("input", updateSend);
 $("prompt").addEventListener("keydown", event => {
  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); if (!$("send").disabled) $("chat-form").requestSubmit(); }
 });
-$("route").addEventListener("change", () => { if (state) renderState(state); });
-$("direct-model").addEventListener("input", updateSend);
-$("model-select").addEventListener("change", updateSend);
+$("route").addEventListener("change", () => { if (state) { renderState(state); if ($("route").value === "direct" && !state.direct?.probed_at) void discoverMiners(true); } });
+$("direct-model").addEventListener("input", () => { if (state) renderState(state); else updateSend(); });
+$("model-select").addEventListener("change", () => { if (state) renderState(state); else updateSend(); });
+$("escrow").addEventListener("input", () => { try { const v = $("escrow").value.trim().replace(",", "."); if (/^(?:0|[1-9][0-9]{0,6})(?:\.[0-9]{1,6})?$/.test(v)) localStorage.setItem("flop-did-chat-escrow", v); } catch {} });
 $("new-chat").addEventListener("click", () => { if (!busy) { newConversation(); $("prompt").focus(); } });
 document.querySelectorAll(".suggestion").forEach(button => button.addEventListener("click", () => { $("prompt").value = button.dataset[lang === "fr" ? "promptFr" : "promptEn"]; updateSend(); $("prompt").focus(); }));
 $("lang").addEventListener("click", () => { lang = lang === "fr" ? "en" : "fr"; try { localStorage.setItem("flop-did-chat-language", lang); } catch {} translate(); });
@@ -518,22 +536,86 @@ $("apply-limits").addEventListener("click", async () => {
 $("refresh").addEventListener("click", () => refreshState());
 $("reconcile").addEventListener("click", () => refreshState());
 $("disconnect").addEventListener("click", async () => { try { renderState(await api("disconnect")); banner(""); } catch (error) { banner(formatError(error), "error"); } });
+async function discoverMiners(autoPickModel = false) {
+ if (scanBusy || !state?.direct?.available) return;
+ scanBusy = true;
+ renderDirect();
+ try {
+  const next = await api("direct/discover", { include_community: true });
+  renderState(next);
+  if (autoPickModel && $("route").value === "direct" && !$("direct-model").value.trim()) {
+   const ready = (next.direct?.live_miners || []).filter(m => m.ready && m.model && m.address !== next.account?.address);
+   const current = selectedModel();
+   if (ready.length && !ready.some(m => m.model === current)) {
+    const firstModel = ready[0].model;
+    const select = $("model-select");
+    if ([...select.options].some(o => o.value === firstModel)) {
+     select.value = firstModel;
+     renderState(next);
+    }
+   }
+  }
+ } catch (error) { banner(formatError(error), "error"); }
+ finally { scanBusy = false; renderDirect(); }
+}
 function renderDirect() {
  const direct = state?.direct;
  const conversation = conversations.find(c => c.id === activeId);
  const turn = conversation?.turns.at(-1);
  $("direct-choice").hidden = !direct?.request_id || direct.request_id !== turn?.id || !["failed","choose_miner"].includes(turn?.state);
+ const targetModel = direct?.model || selectedModel();
+ const probed = Boolean(direct?.probed_at);
+ const live = (direct?.live_miners || []).filter(m => m.address !== state?.account?.address);
+ const matchingLive = live.filter(m => m.ready && m.model === targetModel);
  const select = $("direct-miner"), previous = select.value;
  select.replaceChildren(el("option", "", "—"));
  select.options[0].value = "";
- for (const miner of direct?.miners || []) {
-  const option = el("option", "", miner.name + " · " + short(miner.address));
-  option.value = miner.address;
-  option.disabled = miner.address === state.account?.address;
-  select.append(option);
+ if (probed) {
+  for (const miner of matchingLive) {
+   const bal = miner.free_balance_raw ? rawFlop(miner.free_balance_raw) : null;
+   const label = [miner.name, short(miner.address), bal ? bal + " FLOP" : null, miner.worker_version ? "v" + miner.worker_version.replace(/^v/, "") : null].filter(Boolean).join(" · ");
+   const option = el("option", "", label);
+   option.value = miner.address;
+   select.append(option);
+  }
+  if ([...select.options].some(o => o.value === previous && previous)) select.value = previous;
+  else if (matchingLive.length) select.value = matchingLive[0].address;
+ } else {
+  for (const miner of direct?.miners || []) {
+   const option = el("option", "", miner.name + " · " + short(miner.address));
+   option.value = miner.address;
+   option.disabled = miner.address === state?.account?.address;
+   select.append(option);
+  }
+  if ([...select.options].some(o => o.value === previous)) select.value = previous;
  }
- if ([...select.options].some(o => o.value === previous)) select.value = previous;
- $("miners-empty").hidden = Boolean(direct?.miners?.length);
+ $("direct-scan").disabled = scanBusy || busy || !direct?.available;
+ $("settings-scan").disabled = scanBusy || busy || !direct?.available;
+ $("direct-scan-status").textContent = scanBusy ? t("directScanning")
+  : (probed ? `${matchingLive.length} ${t("directReadyCount")} ${targetModel}` : "");
+ const hints = $("direct-model-hints");
+ hints.replaceChildren();
+ const byModel = new Map();
+ for (const m of live) {
+  if (m.ready && m.model) byModel.set(m.model, (byModel.get(m.model) || 0) + 1);
+ }
+ if (probed && !matchingLive.length && byModel.size) {
+  hints.append(el("span", "micro", t("directOtherModels")));
+  for (const [slug, count] of byModel.entries()) {
+   const btn = el("button", "model-hint", `${slug} (${count})`);
+   btn.type = "button";
+   btn.addEventListener("click", () => {
+    const ms = $("model-select");
+    if ([...ms.options].some(o => o.value === slug)) { ms.value = slug; $("direct-model").value = ""; }
+    else $("direct-model").value = slug;
+    if (state) renderState(state);
+    toast(slug);
+   });
+   hints.append(btn);
+  }
+  hints.hidden = false;
+ } else hints.hidden = true;
+ $("miners-empty").hidden = probed ? Boolean(matchingLive.length || byModel.size) : Boolean(direct?.miners?.length);
  $("direct-prepare").disabled = !select.value || busy;
  const job = direct?.job;
  if (!job) return;
@@ -541,7 +623,9 @@ function renderDirect() {
   submitted: "directSubmitted", opened: "directOpened", verified: "directVerified",
   settled: "directSettled", released: "directReleased", reconcile: "directReconcile", stopped: "directStopped" };
  const reason = job.phase === "stopped" && ({ DIRECT_RUNTIME_UNSUPPORTED: "directRuntimeUnsupported",
-  DIRECT_NETWORK_MISMATCH: "directNetworkMismatch" })[job.error_code];
+  DIRECT_NETWORK_MISMATCH: "directNetworkMismatch", DIRECT_MODEL_MISMATCH: "directModelMismatch",
+  DIRECT_MINER_INACTIVE: "directMinerInactive", DIRECT_INSUFFICIENT_BALANCE: "directInsufficientBalance",
+  DIRECT_FEE_EXCEEDS_CAP: "directFeeExceedsCap" })[job.error_code];
  $("direct-status").textContent = reason ? t(reason).replace("{runtime}", String(job.runtime ?? "?"))
   : t(phases[job.phase] || "directStopped");
  $("direct-sign").hidden = job.phase !== "review";
@@ -583,6 +667,20 @@ function syncDirectPolling() {
  }, 1250);
  updateSend();
 }
+$("direct-scan").addEventListener("click", () => void discoverMiners(false));
+$("settings-scan").addEventListener("click", () => void discoverMiners(true));
+$("direct-add-btn").addEventListener("click", async () => {
+ const endpoint = $("direct-add-url").value.trim();
+ if (!endpoint || scanBusy) return;
+ scanBusy = true; $("direct-add-btn").disabled = true;
+ try {
+  const next = await api("direct/add-miner", { endpoint });
+  $("direct-add-url").value = "";
+  renderState(next);
+  toast(t("directAdded"));
+ } catch (error) { banner(formatError(error), "error"); }
+ finally { scanBusy = false; $("direct-add-btn").disabled = false; renderDirect(); }
+});
 $("direct-miner").addEventListener("change", () => $("direct-prepare").disabled = !$("direct-miner").value || busy);
 $("direct-prepare").addEventListener("click", async () => {
  if (busy || !state.direct.request_id || !$("direct-miner").value) return;
@@ -697,6 +795,10 @@ async function boot() {
    syncDirectPolling();
   }
   try { renderState(await api("models")); } catch (error) { banner(formatError(error), "error"); }
+  if (!autoScanned && state?.direct?.available && ($("route").value === "direct" || state.gateway_block)) {
+   autoScanned = true;
+   void discoverMiners(true);
+  }
  } catch { banner(lang === "fr" ? "Serveur local indisponible. Relancez l’application." : "Local server unavailable. Restart the application.", "error"); }
 }
 setInterval(updateSend, 1000);

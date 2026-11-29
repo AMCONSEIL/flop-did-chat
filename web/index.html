@@ -58,9 +58,9 @@
 <footer class="composer-area">
 <div id="reconcile-note" class="reconcile-note" hidden><span data-i18n="unresolved">A request still needs reconciliation. Check its receipt before sending another.</span><button id="reconcile" class="text-button" data-i18n="checkReceipt">Check receipts</button></div>
 <section id="direct-choice" class="settings" hidden aria-labelledby="direct-title">
-<div class="settings-note"><strong id="direct-title" data-i18n="directTitle">Direct session</strong><p class="micro" data-i18n="directInfo">The direct session uses your testnet wallet balance.</p></div>
-<label><span data-i18n="directReserve">Channel escrow</span> (FLOP)<input id="escrow" inputmode="decimal" value="0.05"></label>
-<p id="miners-empty" class="micro" data-i18n="minersEmpty">Configure a miner in .local/direct-miners.json and restart the chat.</p>
+<div class="settings-note"><div class="small-row"><strong id="direct-title" data-i18n="directTitle">Direct session</strong><button id="direct-scan" class="text-button" type="button" data-i18n="directScan">Scan live miners</button></div><p class="micro" data-i18n="directInfo">The direct session uses your testnet wallet balance.</p><p id="direct-scan-status" class="micro" role="status"></p><div id="direct-model-hints" class="model-hints" hidden></div></div>
+<label><span data-i18n="directReserve">Channel escrow</span> (FLOP)<input id="escrow" inputmode="decimal" value="0.2"></label>
+<p id="miners-empty" class="micro" data-i18n="minersEmpty">Scan live miners or add a miner URL in Settings.</p>
 <label><span data-i18n="directMiner">Miner</span><select id="direct-miner"></select></label>
 <button id="direct-prepare" class="button" type="button" data-i18n="directPrepare">Review costs</button>
 </section>
@@ -77,6 +77,7 @@
 <label><span data-i18n="requestLimit">Your per-request cap (FLOP)</span><input id="request-limit" type="number" min="0" step="any" value="0.9"></label>
 <label><span data-i18n="sessionLimit">Your cap for this chat (FLOP)</span><input id="session-limit" type="number" min="0" step="any" value="0.9"></label>
 <button id="apply-limits" class="button" type="button" data-i18n="applyLimits">Apply</button>
+<div class="settings-note"><div class="small-row"><span data-i18n="directAddMiner">Add direct miner (HTTPS URL)</span><button id="settings-scan" class="text-button" type="button" data-i18n="directScan">Scan live miners</button></div><div class="inline-add"><input id="direct-add-url" placeholder="https://miner.example.org" autocomplete="off"><button id="direct-add-btn" class="button" type="button" data-i18n="directAddBtn">Add</button></div></div>
 </div>
 <p class="composer-hint"><span data-i18n="sendHint">Enter to send · Shift + Enter for a new line</span><span id="context-count"></span></p>
 </footer>

@@ -8,14 +8,102 @@ import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
+import urllib.request
 
 BASE = Path(__file__).resolve().parent
 FEE_CAP = 20_000_000_000_000_000
 RAW = 10**18
 HASH = re.compile(r"0x[0-9a-f]{64}")
+COMMUNITY_ISSUES = (743, 1593, 1608, 1618)
+URL_RE = re.compile(r"https://[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}(?=/|\s|\"|'|\)|,|;|$)")
+NON_MINER_DOMAINS = (
+    "github.com", "githubusercontent.com", "flop.network", "flop.finance",
+    "flopscan.io", "npmjs.com", "huggingface.co", "x.com", "twitter.com",
+    "cloudflare.com", "discord.gg", "discord.com", "t.me", "youtube.com",
+    "youtu.be", "example.com", "example.org", "example.net",
+)
+SAFE_ERROR_CODES = {
+    "DIRECT_RUNTIME_UNSUPPORTED",
+    "DIRECT_NETWORK_MISMATCH",
+    "DIRECT_MODEL_MISMATCH",
+    "DIRECT_MINER_INACTIVE",
+    "DIRECT_INSUFFICIENT_BALANCE",
+    "DIRECT_FEE_EXCEEDS_CAP",
+}
 
 def model_slug(value):
     return isinstance(value, str) and len(value) <= 200 and bool(re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*", value))
+
+def valid_origin(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        endpoint = urlsplit(value.strip())
+    except ValueError:
+        return None
+    if (endpoint.scheme != "https" or not endpoint.hostname
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}", endpoint.netloc)
+            or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment):
+        return None
+    host = endpoint.hostname.lower()
+    if host.split(".")[-1] in {"localhost", "local", "internal", "lan", "home", "test", "invalid"}:
+        return None
+    return "https://" + endpoint.netloc.lower()
+
+def is_non_miner_host(origin):
+    host = urlsplit(origin).hostname.lower()
+    return any(host == d or host.endswith("." + d) for d in NON_MINER_DOMAINS)
+
+def excluded_miners(path, parse_identity, error):
+    blocked = set()
+    if path.exists():
+        try:
+            if path.stat().st_size > 16_384:
+                return blocked
+            entries = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(entries, list):
+                for item in entries[:50]:
+                    if isinstance(item, str):
+                        try:
+                            blocked.add(parse_identity(item)["address"])
+                        except (ValueError, error):
+                            pass
+        except (ValueError, OSError):
+            pass
+    return blocked
+
+def fetch_community_endpoints(issues=COMMUNITY_ISSUES, timeout=8):
+    found = []
+    seen = set()
+    for num in issues:
+        for url in (f"https://api.github.com/repos/flop-labs/network/issues/{num}",
+                    f"https://api.github.com/repos/flop-labs/network/issues/{num}/comments?per_page=100"):
+            try:
+                req = urllib.request.Request(url, headers={
+                    "User-Agent": "FLOP-DID-Chat/0.3.1",
+                    "Accept": "application/vnd.github+json",
+                })
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    if getattr(resp, "status", 200) != 200:
+                        continue
+                    data = json.loads(resp.read(512_000).decode("utf-8", errors="replace"))
+            except Exception:
+                continue
+            items = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+            for item in items:
+                body = item.get("body") if isinstance(item, dict) else None
+                if not isinstance(body, str):
+                    continue
+                for match in URL_RE.findall(body):
+                    origin = valid_origin(match)
+                    if not origin or origin in seen or is_non_miner_host(origin):
+                        continue
+                    seen.add(origin)
+                    host = urlsplit(origin).hostname or "miner"
+                    found.append({"name": host.split(".")[0][:80] or host[:80], "endpoint": origin})
+                    if len(found) >= 25:
+                        return found
+    return found
 
 def configured_miners(path, parse_identity, error):
     miners = []
@@ -30,23 +118,14 @@ def configured_miners(path, parse_identity, error):
                 if not isinstance(entry, dict) or not all(isinstance(entry.get(k), str)
                                                           for k in ("name", "address", "endpoint")):
                     continue
-                try:
-                    endpoint = urlsplit(entry["endpoint"])
-                except ValueError:
-                    continue
-                if (endpoint.scheme != "https" or not endpoint.hostname
-                        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}", endpoint.netloc)
-                        or endpoint.path not in ("", "/") or endpoint.query or endpoint.fragment
-                        or not entry["name"].strip() or len(entry["name"]) > 80):
+                origin = valid_origin(entry["endpoint"])
+                if not origin or not entry["name"].strip() or len(entry["name"]) > 80:
                     continue
                 try:
                     address = parse_identity(entry["address"])["address"]
                     if address != entry["address"]:
                         continue
                 except (ValueError, error):
-                    continue
-                origin = "https://" + endpoint.netloc.lower()
-                if endpoint.hostname.split(".")[-1] in {"localhost","local","internal","lan","home","test","invalid"}:
                     continue
                 if address not in {miner["address"] for miner in miners}:
                     pin = entry.get("enclaveKey")
@@ -61,8 +140,14 @@ def configured_miners(path, parse_identity, error):
 
 class Direct:
     def __init__(self, chat, error, parse_identity):
-        self.chat, self.error = chat, error
-        self.miners = configured_miners(chat.ledger.path.with_name("direct-miners.json"), parse_identity, error)
+        self.chat, self.error, self.parse_identity = chat, error, parse_identity
+        self.miners_path = chat.ledger.path.with_name("direct-miners.json")
+        self.excluded_path = chat.ledger.path.with_name("excluded-miners.json")
+        self.miners = configured_miners(self.miners_path, parse_identity, error)
+        self.excluded = excluded_miners(self.excluded_path, parse_identity, error)
+        self.live_miners = []
+        self.probed_at = None
+        self.probed_block = None
         self.node = shutil.which("node")
         self.available = bool(self.node and (BASE / "node_modules/@flop-labs/sdk/package.json").is_file())
         self.job = None
@@ -72,8 +157,154 @@ class Direct:
 
     def snapshot(self):
         return {"available": self.available, "miners": self.miners,
+                "live_miners": self.live_miners, "probed_at": self.probed_at, "probed_block": self.probed_block,
                 "job": {k: v for k, v in self.job.items() if k not in {"process", "payload", "row"}}
                 if self.job and self.job["address"] == (self.chat.account or {}).get("address") else None}
+
+    def start_probe_process(self):
+        names = ("SYSTEMROOT", "WINDIR", "PATH", "TEMP", "TMP", "LANG")
+        env = {name: os.environ[name] for name in names if name in os.environ}
+        return subprocess.Popen([self.node, str(BASE / "miner_probe.mjs")], cwd=BASE, env=env,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, encoding="utf-8", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+    def run_probe(self, candidates):
+        payload = {"miners": candidates[:30]}
+        try:
+            with self.start_probe_process() as process:
+                try:
+                    output, _ = process.communicate(json.dumps(payload) + "\n", timeout=40)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+                    raise
+            result = json.loads(output)
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            raise self.error("DIRECT_PROBE_UNAVAILABLE", 503) from None
+        if not isinstance(result, dict) or not result.get("ok"):
+            code = result.get("error_code") if isinstance(result, dict) else None
+            if code in SAFE_ERROR_CODES:
+                raise self.error(code, 503)
+            raise self.error("DIRECT_PROBE_UNAVAILABLE", 503)
+        return result
+
+    def discover(self, body):
+        c = self.chat
+        with c.lock:
+            if not self.available:
+                raise self.error("DIRECT_UNAVAILABLE", 503)
+            self.miners = configured_miners(self.miners_path, self.parse_identity, self.error)
+            self.excluded = excluded_miners(self.excluded_path, self.parse_identity, self.error)
+            account_addr = (c.account or {}).get("address")
+            local = [dict(m) for m in self.miners]
+            include_community = body.get("include_community", True) is not False
+        candidates = []
+        seen_origins = set()
+        for m in local:
+            origin = m["endpoint"].lower()
+            seen_origins.add(origin)
+            candidates.append(m)
+        if include_community:
+            for item in fetch_community_endpoints():
+                origin = item["endpoint"].lower()
+                if origin not in seen_origins:
+                    seen_origins.add(origin)
+                    candidates.append(item)
+        if not candidates:
+            with c.lock:
+                self.live_miners = []
+                self.probed_at = int(c.clock() * 1000)
+                return c.snapshot()
+        result = self.run_probe(candidates)
+        probed = []
+        seen_addrs = set()
+        with c.lock:
+            excluded = set(self.excluded)
+            if account_addr:
+                excluded.add(account_addr)
+            for item in result.get("miners") or []:
+                if not isinstance(item, dict):
+                    continue
+                addr = item.get("address")
+                if addr and addr in excluded:
+                    continue
+                if addr and addr in seen_addrs:
+                    continue
+                if addr:
+                    seen_addrs.add(addr)
+                probed.append({
+                    "name": str(item.get("name") or "miner")[:80],
+                    "address": addr,
+                    "endpoint": item.get("endpoint"),
+                    "status": item.get("status") or "offline",
+                    "ready": bool(item.get("ready")),
+                    "model": item.get("model"),
+                    "registry_model": item.get("registry_model"),
+                    "worker_version": item.get("worker_version"),
+                    "free_balance_raw": item.get("free_balance_raw"),
+                    "min_balance_ok": bool(item.get("min_balance_ok")),
+                })
+            # Ready miners sorted by highest free balance first, then non-ready miners.
+            probed.sort(key=lambda m: (not m["ready"], -(int(m["free_balance_raw"] or "0") if str(m["free_balance_raw"] or "").isdigit() else 0), m["name"].lower()))
+            self.live_miners = probed
+            self.probed_at = int(c.clock() * 1000)
+            self.probed_block = result.get("block") if isinstance(result.get("block"), int) else None
+            return c.snapshot()
+
+    def add_miner(self, body):
+        c = self.chat
+        origin = valid_origin(body.get("endpoint"))
+        if not origin:
+            raise self.error("DIRECT_MINER_INVALID")
+        raw_name = body.get("name")
+        name = raw_name.strip()[:80] if isinstance(raw_name, str) and raw_name.strip() else (urlsplit(origin).hostname or "miner")[:80]
+        with c.lock:
+            if not self.available:
+                raise self.error("DIRECT_UNAVAILABLE", 503)
+            account_addr = (c.account or {}).get("address")
+            excluded = set(self.excluded)
+            if account_addr:
+                excluded.add(account_addr)
+        result = self.run_probe([{"name": name, "endpoint": origin}])
+        items = result.get("miners") or []
+        probed = items[0] if items else None
+        addr = probed.get("address") if isinstance(probed, dict) else None
+        if not addr or probed.get("status") in {"offline", "proof_invalid"} or addr in excluded:
+            raise self.error("DIRECT_MINER_INVALID")
+        with c.lock:
+            current = configured_miners(self.miners_path, self.parse_identity, self.error)
+            updated = [m for m in current if m["address"] != addr and m["endpoint"].lower() != origin]
+            if len(updated) >= 20:
+                raise self.error("DIRECT_MINER_INVALID")
+            updated.append({"name": name, "address": addr, "endpoint": origin})
+            self.miners_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.miners_path.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(updated, fh, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.miners_path)
+            self.miners = updated
+            self.live_miners = [m for m in self.live_miners if m.get("address") != addr and (m.get("endpoint") or "").lower() != origin]
+            self.live_miners.insert(0, {
+                "name": name, "address": addr, "endpoint": origin,
+                "status": probed.get("status") or "offline", "ready": bool(probed.get("ready")),
+                "model": probed.get("model"), "registry_model": probed.get("registry_model"),
+                "worker_version": probed.get("worker_version"), "free_balance_raw": probed.get("free_balance_raw"),
+                "min_balance_ok": bool(probed.get("min_balance_ok")),
+            })
+            self.probed_at = int(c.clock() * 1000)
+            return c.snapshot()
+
+    def _find_miner(self, address):
+        miner = next((m for m in self.miners if m["address"] == address), None)
+        if miner:
+            return miner
+        live = next((m for m in self.live_miners if m.get("address") == address and m.get("ready") and valid_origin(m.get("endpoint"))), None)
+        if live:
+            return {"name": live["name"], "address": live["address"], "endpoint": live["endpoint"]}
+        return None
 
     def prepare(self, body):
         c = self.chat
@@ -83,9 +314,9 @@ class Direct:
                 raise self.error("DIRECT_UNAVAILABLE", 503)
             if not source or body.get("request_id") != source["id"] or not c.direct_allowed(source):
                 raise self.error("DIRECT_NOT_ALLOWED", 409)
-            miner = next((m for m in self.miners if m["address"] == body.get("miner")), None)
+            miner = self._find_miner(body.get("miner"))
             address = c.account["address"]
-            if not miner or miner["address"] == address:
+            if not miner or miner["address"] == address or miner["address"] in self.excluded:
                 raise self.error("DIRECT_MINER_INVALID")
             value = str(body.get("escrow", "0.05"))
             if not re.fullmatch(r"(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,18})?", value):
@@ -202,7 +433,7 @@ class Direct:
                         job["phase"] = phase
                     elif phase == "not_submitted":
                         code = event.get("error_code")
-                        if code in {"DIRECT_RUNTIME_UNSUPPORTED", "DIRECT_NETWORK_MISMATCH"}:
+                        if code in SAFE_ERROR_CODES:
                             job["error_code"] = code
                             runtime = event.get("runtime")
                             if type(runtime) is int and 0 <= runtime <= 2**32 - 1:

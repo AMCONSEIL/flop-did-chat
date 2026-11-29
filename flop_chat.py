@@ -488,6 +488,8 @@ class Chat:
                     "last_error": self.last_error, "gateway_block": self.direct_gateway_block(),
                     "direct": {**self.direct.snapshot(),
                                "request_id": self.direct_candidate["id"] if self.direct.available and
+                               self.direct_candidate and self.direct_allowed(self.direct_candidate) else None,
+                               "model": self.direct_candidate["model"] if self.direct.available and
                                self.direct_candidate and self.direct_allowed(self.direct_candidate) else None}}
 
     def faucet_action(self, action, body):
@@ -783,6 +785,8 @@ def make_handler(chat):
                           "/api/faucet/prepare": lambda: chat.faucet_action("prepare", body),
                           "/api/faucet/submit": lambda: chat.faucet_action("submit", body),
                           "/api/direct/prepare": lambda: chat.direct.prepare(body),
+                          "/api/direct/discover": lambda: chat.direct.discover(body),
+                          "/api/direct/add-miner": lambda: chat.direct.add_miner(body),
                           "/api/direct/sign": lambda: chat.direct.sign(body),
                           "/api/direct/submit": lambda: chat.direct.submit(body),
                           "/api/direct/cancel": lambda: chat.direct.cancel(body),

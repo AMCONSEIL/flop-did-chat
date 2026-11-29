@@ -77,9 +77,11 @@ async function session(api, job) {
   ]);
   if (!minerRow.isSome || !minerRow.unwrap().isActive.isTrue || !calibration.isSome ||
       BigInt(block) >= amount(calibration.unwrap().acceptedAt) + amount(at.consts.hwCalibration.calibrationLeaseBlocks)) {
-    throw Error("Miner inactive or calibration expired");
+    throw Object.assign(new Error("Miner inactive or calibration expired"), { code: "DIRECT_MINER_INACTIVE" });
   }
-  if (amount(balance.data.free) < escrow + feeCap) throw Error("Insufficient Testnet wallet balance");
+  if (amount(balance.data.free) < escrow + feeCap) {
+    throw Object.assign(new Error("Insufficient Testnet wallet balance"), { code: "DIRECT_INSUFFICIENT_BALANCE" });
+  }
 
   const guardedFetch = await minerFetch(endpoint);
   globalThis.fetch = guardedFetch; // The SDK's miner transport also uses this pinned TLS connection.
@@ -98,7 +100,7 @@ async function session(api, job) {
         amount(sla.maxTurns) !== 1n || amount(sla.maxDuration) !== runtime.maxDuration ||
         amount(sla.reattestEvery) !== 1n) throw Error("Unexpected miner, model, reserve or SLA");
     const fee = amount((await api.tx(call).paymentInfo(address)).partialFee);
-    if (fee > feeCap) throw Error("Opening fee exceeds the local cap");
+    if (fee > feeCap) throw Object.assign(new Error("Opening fee exceeds the local cap"), { code: "DIRECT_FEE_EXCEEDS_CAP" });
     candidate = u8aToHex(channelIdV1(hexToU8a(genesis), decodeAddress(address), decodeAddress(miner), amount(nonce)));
     const preview = { escrow, fee, fee_cap: feeCap, total: escrow + fee, channel_id: candidate,
       scan_from: block, model, worker_version: workerVersion, duration_seconds: job.duration, precision: precision.toString(), max_tokens: maxTokens, expires_at: Date.now() + 60_000 };

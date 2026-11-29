@@ -15,7 +15,10 @@ export async function provenModel({ endpoint, miner, model, enclaveKey }, regist
   const challenge = randomBytes(32);
   const proof = await fetchSessionInfoProof(endpoint, challenge, fetchImpl);
   const wire = proof.model_identity;
-  if (!slug.test(model) || wire?.requested_slug !== model || !bareHash.test(proof.enclave_key) ||
+  if (!slug.test(model) || wire?.requested_slug !== model) {
+    throw Object.assign(new Error("Miner serves a different model"), { code: "DIRECT_MODEL_MISMATCH" });
+  }
+  if (!bareHash.test(proof.enclave_key) ||
       (enclaveKey && enclaveKey !== proof.enclave_key) ||
       ![wire.model_hash, wire.measured_root, wire.decode_policy_hash].every(hash => bareHash.test(hash))) {
     throw Error("Unexpected miner identity");

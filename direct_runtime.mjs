@@ -12,8 +12,15 @@ export function checkDirectNetwork(api) {
     throw Object.assign(new Error("Direct runtime unsupported"), { code: "DIRECT_RUNTIME_UNSUPPORTED", runtime });
   }
 }
+const SAFE_CODES = new Set([
+  "DIRECT_NETWORK_MISMATCH",
+  "DIRECT_MODEL_MISMATCH",
+  "DIRECT_MINER_INACTIVE",
+  "DIRECT_INSUFFICIENT_BALANCE",
+  "DIRECT_FEE_EXCEEDS_CAP",
+]);
 export function directDiagnostic(error) {
-  if (error?.code === "DIRECT_NETWORK_MISMATCH") return { error_code: error.code };
+  if (SAFE_CODES.has(error?.code)) return { error_code: error.code };
   if (error?.code === "DIRECT_RUNTIME_UNSUPPORTED" && Number.isSafeInteger(error.runtime) && error.runtime >= 0) {
     return { error_code: error.code, runtime: error.runtime };
   }

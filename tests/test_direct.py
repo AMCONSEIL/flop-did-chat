@@ -194,3 +194,39 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(self.chat.ledger.rows[job["id"]]["terminal_event"], TX)
         self.assertEqual(str(self.chat.session_commitment()), "0.07")
         self.assertIsNone(self.chat.snapshot()["direct"]["request_id"])
+
+    def test_discover_and_add_miner_respect_exclusions_and_ready_filter(self):
+        other = identity(bytes(range(1, 33)))["address"]
+        blocked = identity(bytes(range(2, 34)))["address"]
+        self.path.with_name("excluded-miners.json").write_text(json.dumps([blocked]))
+        probe_out = {"ok": True, "block": 380000, "miners": [
+            {"name": "LiveReady", "address": other, "endpoint": "https://live.example.org", "status": "ready",
+             "ready": True, "model": MODEL, "registry_model": "Qwen/Qwen3-4B", "worker_version": "0.1.537",
+             "free_balance_raw": str(250 * 10**18), "min_balance_ok": True},
+            {"name": "BlockedOwn", "address": blocked, "endpoint": "https://blocked.example.org", "status": "ready",
+             "ready": True, "model": MODEL, "registry_model": "Qwen/Qwen3-4B", "worker_version": "0.1.513",
+             "free_balance_raw": str(150 * 10**18), "min_balance_ok": True},
+            {"name": "SelfMiner", "address": IDENTITY["address"], "endpoint": "https://self.example.org", "status": "ready",
+             "ready": True, "model": MODEL, "registry_model": "Qwen/Qwen3-4B", "worker_version": "0.1.513",
+             "free_balance_raw": str(50 * 10**18), "min_balance_ok": True},
+        ]}
+        with patch("direct_chat.fetch_community_endpoints", return_value=[{"name": "live", "endpoint": "https://live.example.org"}]), \
+             patch.object(self.direct, "run_probe", return_value=probe_out):
+            snap = self.direct.discover({"include_community": True})
+        live = snap["direct"]["live_miners"]
+        self.assertEqual([m["address"] for m in live], [other])
+        self.assertEqual(snap["direct"]["probed_block"], 380000)
+        # Excluded miner stays blocked before any active job.
+        self.chat.chat({**self.body, "route": "direct"})
+        with self.assertRaisesRegex(ChatError, "DIRECT_MINER_INVALID"):
+            self.direct.prepare({"request_id": REQUEST, "miner": blocked, "escrow": "0.2"})
+        # Can prepare directly against a verified live ready miner without editing direct-miners.json.
+        with patch("direct_chat.threading.Thread") as worker:
+            self.direct.prepare({"request_id": REQUEST, "miner": other, "escrow": "0.2"})
+        self.assertEqual(worker.call_args.kwargs["args"][1]["endpoint"], "https://live.example.org")
+        # add_miner rejects non-HTTPS/local origins and persists verified miners.
+        with self.assertRaisesRegex(ChatError, "DIRECT_MINER_INVALID"):
+            self.direct.add_miner({"endpoint": "http://bad.example.org"})
+        with patch.object(self.direct, "run_probe", return_value={"ok": True, "block": 380001, "miners": [probe_out["miners"][0]]}):
+            added = self.direct.add_miner({"endpoint": "https://live.example.org", "name": "LiveReady"})
+        self.assertTrue(any(m["address"] == other for m in added["direct"]["miners"]))
