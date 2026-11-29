@@ -230,3 +230,47 @@ class DirectTests(unittest.TestCase):
         with patch.object(self.direct, "run_probe", return_value={"ok": True, "block": 380001, "miners": [probe_out["miners"][0]]}):
             added = self.direct.add_miner({"endpoint": "https://live.example.org", "name": "LiveReady"})
         self.assertTrue(any(m["address"] == other for m in added["direct"]["miners"]))
+
+    def test_refund_expired_channel_releases_existing_row_without_duplicate(self):
+        row_id = "direct-" + "a" * 32
+        self.chat.ledger.rows[row_id] = {
+            "request_id": row_id, "gateway_request_id": REQUEST, "route": "direct",
+            "address": IDENTITY["address"], "model": MODEL, "escrow_raw": str(2 * 10**17),
+            "miner": MINER["address"], "channel_id": CHANNEL, "scan_from": 100,
+            "created_at": int(NOW * 1000), "state": "unknown", "local_state": "needs_receipt",
+            "response_received": False, "reserved_spend": 0.2, "settled_spend": None,
+            "settled_spend_raw": None, "terminal_event": None, "max_cost_flop": "0.22",
+            "max_tokens": 256, "opening_fee_estimate_raw": "9000000000000000", "opening_fee_cap_raw": "20000000000000000",
+        }
+        self.chat.ledger.save()
+        # Reconcile reports pending + refundable=True
+        rec_proc = MagicMock()
+        rec_proc.__enter__.return_value = rec_proc
+        rec_proc.communicate.return_value = (json.dumps({
+            "phase": "pending", "chain_state": "Open", "refundable": True, "refund_method": "timeout", "blocks_remaining": 0,
+        }) + "\n", "")
+        with patch.object(self.direct, "start_process", return_value=rec_proc):
+            snap = self.direct.reconcile({"id": row_id})
+        self.assertIn(row_id, snap["unresolved"])
+        self.assertTrue(self.chat.ledger.rows[row_id]["refundable"])
+        # Prepare refund + sign + submit
+        with patch("direct_chat.threading.Thread"):
+            snap2 = self.direct.refund_prepare({"id": row_id})
+        job = self.direct.job
+        self.assertEqual(job["kind"], "refund")
+        job.update(phase="review", payload={"fixture": "refund"}, preview={"action": "refund", "method": "timeout",
+                   "expires_at": 4e12, "channel_id": CHANNEL, "fee": "9448040700000000", "fee_cap": "20000000000000000",
+                   "escrow": str(2 * 10**17)})
+        self.assertEqual(self.direct.sign({"id": job["id"]})["payload"], {"fixture": "refund"})
+        sig = "0x" + "34" * 64
+        sent = []
+        job["process"] = SimpleNamespace(stdin=SimpleNamespace(write=sent.append, flush=lambda: None))
+        snap3 = self.direct.submit({"id": job["id"], "signature": sig})
+        self.assertEqual(list(self.chat.ledger.rows.keys()), [row_id])
+        self.assertEqual(self.chat.ledger.rows[row_id]["local_state"], "refunding")
+        self.assertEqual(json.loads(sent[0])["signature"], sig)
+        # Finalized released event unlocks the chat
+        self.direct.apply_final(self.chat.ledger.rows[row_id], {"phase": "released", "tx": TX})
+        self.assertEqual(self.chat.ledger.rows[row_id]["state"], "released")
+        self.assertEqual(self.chat.ledger.rows[row_id]["terminal_event"], TX)
+        self.assertEqual(self.chat.unresolved(), [])

@@ -785,6 +785,7 @@ def make_handler(chat):
                           "/api/faucet/prepare": lambda: chat.faucet_action("prepare", body),
                           "/api/faucet/submit": lambda: chat.faucet_action("submit", body),
                           "/api/direct/prepare": lambda: chat.direct.prepare(body),
+                          "/api/direct/refund/prepare": lambda: chat.direct.refund_prepare(body),
                           "/api/direct/discover": lambda: chat.direct.discover(body),
                           "/api/direct/add-miner": lambda: chat.direct.add_miner(body),
                           "/api/direct/sign": lambda: chat.direct.sign(body),

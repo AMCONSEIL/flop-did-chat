@@ -33,6 +33,21 @@ async function finalized(api) {
   return { at, block: Number(header.number.toString()) };
 }
 
+function refundInfo(channel, block) {
+  if (!channel) return { refundable: false, refund_method: null, blocks_remaining: null };
+  const stateType = channel.state.type;
+  if (stateType === "Open") {
+    const expiresAt = Number(channel.openedAt.toString()) + Number(channel.sla.maxDuration.toString());
+    return { refundable: block >= expiresAt, refund_method: "timeout", blocks_remaining: Math.max(0, expiresAt - block) };
+  }
+  if (stateType === "PendingAck") {
+    const pending = channel.state.asPendingAck;
+    const deadlineBlock = Number((pending?.ackDeadline ?? pending)?.toString() || "0");
+    return { refundable: deadlineBlock > 0 && block >= deadlineBlock, refund_method: "expireForceOpen", blocks_remaining: deadlineBlock > 0 ? Math.max(0, deadlineBlock - block) : null };
+  }
+  return { refundable: false, refund_method: null, blocks_remaining: null };
+}
+
 async function reconcile(api, job) {
   const { at, block } = await finalized(api);
   const stored = await at.query.computeChannel.channels(job.channel_id);
@@ -40,7 +55,9 @@ async function reconcile(api, job) {
   if (channel && (!sameAccount(channel.miner.toString(), job.miner) || !sameAccount(channel.agent.toString(), job.address))) {
     throw Error("Finalized channel identity mismatch");
   }
-  if (channel && channel.state.type !== "Closed") return send({ phase: "pending", chain_state: channel.state.type });
+  if (channel && channel.state.type !== "Closed") {
+    return send({ phase: "pending", chain_state: channel.state.type, ...refundInfo(channel, block) });
+  }
   const start = Number(job.scan_from);
   const end = Math.min(start + 63, block);
   for (let height = start; height <= end;) {
@@ -155,12 +172,83 @@ async function session(api, job) {
     burned_raw: result.settlement.burned, aggregate_gn: result.settlement.aggregateGn });
 }
 
+async function refund(api, job) {
+  const { address, miner, channel_id: channelId } = job;
+  const feeCap = amount(job.fee_cap);
+  const { at, block } = await finalized(api);
+  const [stored, balance] = await Promise.all([
+    at.query.computeChannel.channels(channelId),
+    at.query.system.account(address),
+  ]);
+  const channel = stored.unwrapOr(null);
+  if (!channel || !sameAccount(channel.miner.toString(), miner) || !sameAccount(channel.agent.toString(), address)) {
+    throw Error("Finalized channel identity mismatch");
+  }
+  const info = refundInfo(channel, block);
+  if (!info.refundable || !info.refund_method) {
+    throw Object.assign(new Error("Channel is not yet expired"), { code: "DIRECT_NOT_EXPIRED" });
+  }
+  const tx = info.refund_method === "timeout"
+    ? api.tx.computeChannel.timeout(channelId)
+    : api.tx.computeChannel.expireForceOpen(channelId);
+  const fee = amount((await tx.paymentInfo(address)).partialFee);
+  if (fee > feeCap) throw Object.assign(new Error("Refund fee exceeds the local cap"), { code: "DIRECT_FEE_EXCEEDS_CAP" });
+  if (amount(balance.data.free) < fee) throw Object.assign(new Error("Insufficient Testnet wallet balance"), { code: "DIRECT_INSUFFICIENT_BALANCE" });
+  const escrow = amount(channel.escrow);
+  let signing = false;
+  const signer = { address, signer: { async signPayload(payload) {
+    if (signing || !sameAccount(payload.address, address) || payload.genesisHash !== genesis ||
+        amount(payload.tip ?? 0) !== 0n) throw Error("Unexpected signer, network or tip");
+    signing = true;
+    const call = api.registry.createType("Call", payload.method);
+    if (call.section !== "computeChannel" || call.method !== info.refund_method ||
+        call.args[0]?.toHex() !== channelId) throw Error("Unexpected refund call");
+    const liveFee = amount((await api.tx(call).paymentInfo(address)).partialFee);
+    if (liveFee > feeCap) throw Object.assign(new Error("Refund fee exceeds the local cap"), { code: "DIRECT_FEE_EXCEEDS_CAP" });
+    const preview = { action: "refund", method: info.refund_method, escrow, fee: liveFee, fee_cap: feeCap,
+      total: liveFee, channel_id: channelId, scan_from: block, model: job.model || "direct",
+      worker_version: info.refund_method, duration_seconds: 0, precision: "refund", max_tokens: 0,
+      expires_at: Date.now() + 60_000 };
+    send({ phase: "review", preview, payload });
+    const { signature } = await read();
+    if (Date.now() >= preview.expires_at || !/^0x(?:00|01)?[0-9a-f]{128}$/i.test(signature)) throw Error("Invalid or expired signature");
+    const encoded = api.registry.createType("ExtrinsicPayload", payload, { version: payload.version }).toU8a({ method: true });
+    const bytes = encoded.length > 256 ? blake2AsU8a(encoded) : encoded;
+    if (!walletSignature(job.keyType, decodeAddress(address), bytes, signature)) throw Error("Wallet signature mismatch");
+    const [currentNonce, currentFee] = await Promise.all([
+      api.rpc.system.accountNextIndex(address), api.tx(call).paymentInfo(address),
+    ]);
+    if (amount(currentNonce) !== amount(payload.nonce) || amount(currentFee.partialFee) > feeCap ||
+        amount(api.runtimeVersion.specVersion) !== amount(payload.specVersion) ||
+        Date.now() >= preview.expires_at) throw Error("Account, runtime or quote changed");
+    broadcastAuthorized = true;
+    return { id: 1, signature: signature.length === 130 ? ("0x" + (job.keyType === "sr25519" ? "01" : "00") + signature.slice(2)) : signature };
+  } } };
+  const txHash = await new Promise((resolvePromise, rejectPromise) => {
+    let unsub = null;
+    const timer = setTimeout(() => {
+      if (unsub) try { unsub(); } catch {}
+      rejectPromise(new Error("Refund finalization timeout"));
+    }, 120_000);
+    tx.signAndSend(address, { signer: signer.signer }, ({ status, dispatchError, txHash: hash }) => {
+      if (status.isFinalized) {
+        clearTimeout(timer);
+        if (unsub) try { unsub(); } catch {}
+        if (dispatchError) rejectPromise(new Error("Refund dispatch error"));
+        else resolvePromise(hash.toHex());
+      }
+    }).then(u => { unsub = u; }).catch(e => { clearTimeout(timer); rejectPromise(e); });
+  });
+  send({ phase: "released", tx: txHash });
+}
+
 try {
   const job = await read();
   await provider.connect();
   const api = await ApiPromise.create({ provider, throwOnConnect: true, throwOnUnknown: true, noInitWarn: true });
   checkDirectNetwork(api);
   if (job.action === "reconcile") await reconcile(api, job);
+  else if (job.action === "refund") await refund(api, job);
   else await session(api, job);
 } catch (error) {
   // Only allowlisted diagnostics; never raw RPC errors or private inputs.

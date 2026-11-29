@@ -56,7 +56,7 @@
 <div id="working" class="working" hidden><span class="working-dot"></span><span data-i18n="working">Request sent. Waiting for the network…</span></div>
 </section>
 <footer class="composer-area">
-<div id="reconcile-note" class="reconcile-note" hidden><span data-i18n="unresolved">A request still needs reconciliation. Check its receipt before sending another.</span><button id="reconcile" class="text-button" data-i18n="checkReceipt">Check receipts</button></div>
+<div id="reconcile-note" class="reconcile-note" hidden><span data-i18n="unresolved">A request still needs reconciliation. Check its receipt before sending another.</span><div class="reconcile-actions"><button id="reconcile" class="text-button" data-i18n="checkReceipt">Check receipts</button><button id="reconcile-refund" class="button" type="button" hidden data-i18n="directRefund">Refund expired channel</button></div></div>
 <section id="direct-choice" class="settings" hidden aria-labelledby="direct-title">
 <div class="settings-note"><div class="small-row"><strong id="direct-title" data-i18n="directTitle">Direct session</strong><button id="direct-scan" class="text-button" type="button" data-i18n="directScan">Scan live miners</button></div><p class="micro" data-i18n="directInfo">The direct session uses your testnet wallet balance.</p><p id="direct-scan-status" class="micro" role="status"></p><div id="direct-model-hints" class="model-hints" hidden></div></div>
 <label><span data-i18n="directReserve">Channel escrow</span> (FLOP)<input id="escrow" inputmode="decimal" value="0.2"></label>

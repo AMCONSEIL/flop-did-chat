@@ -33,6 +33,7 @@ SAFE_ERROR_CODES = {
     "DIRECT_MINER_INACTIVE",
     "DIRECT_INSUFFICIENT_BALANCE",
     "DIRECT_FEE_EXCEEDS_CAP",
+    "DIRECT_NOT_EXPIRED",
 }
 
 def model_slug(value):
@@ -380,6 +381,29 @@ class Direct:
             raise self.error("DIRECT_PREVIEW_EXPIRED", 409)
         return job
 
+    def refund_prepare(self, body):
+        c = self.chat
+        with c.lock:
+            ident = body.get("id")
+            row = c.ledger.rows.get(ident) if isinstance(ident, str) else None
+            if (not self.available or self.active() or not row or row.get("route") != "direct"
+                    or row.get("state") in {"settled", "released"}
+                    or row.get("address") != (c.account or {}).get("address")
+                    or not isinstance(row.get("channel_id"), str) or not HASH.fullmatch(row["channel_id"])):
+                raise self.error("DIRECT_NOT_ALLOWED", 409)
+            address = c.account["address"]
+            miner = next((m for m in self.miners if m["address"] == row["miner"]), None) or {
+                "name": row["miner"][:10] + "…" + row["miner"][-6:], "address": row["miner"], "endpoint": "",
+            }
+            self.job = job = {"id": "refund-" + ident, "kind": "refund", "row_id": ident, "source_id": row.get("gateway_request_id"),
+                              "address": address, "miner": miner, "model": row.get("model") or "direct",
+                              "escrow_raw": str(row.get("escrow_raw") or "0"), "phase": "checking"}
+            worker_input = {"action": "refund", "address": address, "miner": row["miner"],
+                            "channel_id": row["channel_id"], "model": row.get("model") or "direct",
+                            "keyType": c.account["type"], "fee_cap": str(FEE_CAP)}
+            threading.Thread(target=self.run, args=(job, worker_input), daemon=True).start()
+            return c.snapshot()
+
     def submit(self, body):
         c = self.chat
         with c.lock:
@@ -387,6 +411,16 @@ class Direct:
             signature = body.get("signature")
             if not isinstance(signature, str) or not re.fullmatch(r"0x(?:00|01)?[0-9a-fA-F]{128}", signature):
                 raise self.error("SIGNATURE_INVALID")
+            if job.get("kind") == "refund":
+                row = c.ledger.rows.get(job["row_id"])
+                if not row or row.get("state") in {"settled", "released"}:
+                    raise self.error("DIRECT_NOT_ALLOWED", 409)
+                row["local_state"] = "refunding"
+                c.ledger.save()
+                job.update(row=row, phase="submitted")
+                job["process"].stdin.write(json.dumps({"signature": signature}) + "\n")
+                job["process"].stdin.flush()
+                return c.snapshot()
             if job["id"] in c.ledger.rows or c.unresolved():
                 raise self.error("RECONCILE_REQUIRED", 409)
             preview = job["preview"]
@@ -457,7 +491,7 @@ class Direct:
                         job.update(phase=phase, reply=event["reply"])
                         job["row"]["response_received"] = True
                         self.chat.ledger.save()
-                    elif phase == "settled":
+                    elif phase in {"settled", "released"}:
                         self.apply_final(job["row"], event)
                         job["phase"] = phase
                     elif phase == "not_submitted":
@@ -468,7 +502,10 @@ class Direct:
                             if type(runtime) is int and 0 <= runtime <= 2**32 - 1:
                                 job["runtime"] = runtime
                         if job.get("row"):
-                            job["row"].update(state="released", local_state="not_submitted")
+                            if job.get("kind") == "refund":
+                                job["row"]["local_state"] = "needs_receipt"
+                            else:
+                                job["row"].update(state="released", local_state="not_submitted")
                             self.chat.ledger.save()
                         job["phase"] = "stopped"
         except (OSError, ValueError, KeyError):
@@ -483,7 +520,7 @@ class Direct:
                 process.stdin.close()
                 process.stdout.close()
             with self.chat.lock:
-                if job["phase"] not in {"settled", "cancelled", "stopped"}:
+                if job["phase"] not in {"settled", "released", "cancelled", "stopped"}:
                     row = job.get("row")
                     job["phase"] = "reconcile" if row else "stopped"
                     if row:
@@ -501,7 +538,8 @@ class Direct:
         phase, tx = event["phase"], event["tx"]
         if not isinstance(tx, str) or not HASH.fullmatch(tx):
             raise ValueError("invalid finalized transaction")
-        update = {"state": phase, "local_state": "reconciled", "terminal_event": tx}
+        update = {"state": phase, "local_state": "reconciled", "terminal_event": tx,
+                  "refundable": False, "refund_method": None, "blocks_remaining": None}
         if phase == "settled":
             paid, burned = int(event["miner_paid_raw"]), int(event["burned_raw"])
             escrow = int(row["escrow_raw"])
@@ -541,7 +579,9 @@ class Direct:
                     if self.job and self.job["id"] == ident:
                         self.job["phase"] = event["phase"]
                 elif event["phase"] == "pending":
-                    row.update(chain_state=event["chain_state"], scan_from=event.get("scan_from", row["scan_from"]))
+                    row.update(chain_state=event["chain_state"], scan_from=event.get("scan_from", row["scan_from"]),
+                               refundable=bool(event.get("refundable")), refund_method=event.get("refund_method"),
+                               blocks_remaining=event.get("blocks_remaining"))
                     c.ledger.save()
                 else:
                     raise ValueError

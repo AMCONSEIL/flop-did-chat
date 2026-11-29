@@ -18,6 +18,7 @@ const SAFE_CODES = new Set([
   "DIRECT_MINER_INACTIVE",
   "DIRECT_INSUFFICIENT_BALANCE",
   "DIRECT_FEE_EXCEEDS_CAP",
+  "DIRECT_NOT_EXPIRED",
 ]);
 export function directDiagnostic(error) {
   if (SAFE_CODES.has(error?.code)) return { error_code: error.code };

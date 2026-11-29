@@ -18,6 +18,10 @@ const TEXT = {
  directMinerInactive: ["Préparation arrêtée avant envoi : mineur inactif ou calibration expirée sur la chaîne.", "Preparation stopped before submission: miner is inactive or calibration expired on-chain."],
  directInsufficientBalance: ["Préparation arrêtée avant envoi : solde libre Testnet insuffisant pour la réserve et les frais.", "Preparation stopped before submission: insufficient Testnet free balance for escrow and fees."],
  directFeeExceedsCap: ["Préparation arrêtée avant envoi : frais d’ouverture supérieurs au plafond local.", "Preparation stopped before submission: opening fee exceeds the local cap."],
+ directRefund: ["Rembourser le canal expiré", "Refund expired channel"],
+ directNotExpired: ["Ce canal n’est pas encore expiré sur la chaîne finalisée. Réessayez après son échéance.", "This channel has not expired on the finalized chain yet. Retry after its deadline."],
+ directRefundReview: ["Vérifiez les frais avant de signer le remboursement sur la chaîne.", "Review the fee before signing the on-chain refund."],
+ directRefundSubmitted: ["Remboursement soumis. En attente de finalisation…", "Refund submitted. Waiting for finalization…"],
  fRefresh: ["Vérifier le solde et le faucet", "Check balance and faucet"], fClaim: ["Réclamer +10 FLOP", "Claim +10 FLOP"],
  fBalance: ["Solde libre finalisé", "Finalized free balance"], fRemaining: ["Budget restant", "Remaining budget"],
  fRollover: ["Le prochain crédit exige une dépense réglée.", "The next grant requires one settled spend."],
@@ -368,6 +372,9 @@ function renderState(next) {
  $("session-limit").value = state.limits.session_cap;
  $("reconcile-note").hidden = !state.unresolved.length;
  $("reconcile").disabled = directActive(state.direct?.job?.phase);
+ const refundableRow = state.requests.find(r => r.route === "direct" && state.unresolved.includes(r.request_id) && r.refundable);
+ $("reconcile-refund").hidden = !refundableRow;
+ $("reconcile-refund").disabled = directActive(state.direct?.job?.phase);
  renderFaucet(); renderReceipts(); renderConversations(); renderDirect(); updateSend();
 }
 function translate() {
@@ -535,6 +542,19 @@ $("apply-limits").addEventListener("click", async () => {
 });
 $("refresh").addEventListener("click", () => refreshState());
 $("reconcile").addEventListener("click", () => refreshState());
+$("reconcile-refund").addEventListener("click", async () => {
+ const row = state?.requests.find(r => r.route === "direct" && state.unresolved.includes(r.request_id) && r.refundable);
+ if (!row || busy) return;
+ busy = true;
+ $("direct-error").hidden = true;
+ try {
+  renderState(await api("direct/refund/prepare", { id: row.request_id }));
+  $("direct-dialog").showModal();
+  syncDirectPolling();
+ } catch (error) {
+  busy = false; renderDirect(); updateSend(); banner(formatError(error), "error");
+ }
+});
 $("disconnect").addEventListener("click", async () => { try { renderState(await api("disconnect")); banner(""); } catch (error) { banner(formatError(error), "error"); } });
 async function discoverMiners(autoPickModel = false) {
  if (scanBusy || !state?.direct?.available) return;
@@ -625,15 +645,23 @@ function renderDirect() {
  const reason = job.phase === "stopped" && ({ DIRECT_RUNTIME_UNSUPPORTED: "directRuntimeUnsupported",
   DIRECT_NETWORK_MISMATCH: "directNetworkMismatch", DIRECT_MODEL_MISMATCH: "directModelMismatch",
   DIRECT_MINER_INACTIVE: "directMinerInactive", DIRECT_INSUFFICIENT_BALANCE: "directInsufficientBalance",
-  DIRECT_FEE_EXCEEDS_CAP: "directFeeExceedsCap" })[job.error_code];
+  DIRECT_FEE_EXCEEDS_CAP: "directFeeExceedsCap", DIRECT_NOT_EXPIRED: "directNotExpired" })[job.error_code];
+ const refundPhase = job.kind === "refund" && ({ review: "directRefundReview", submitted: "directRefundSubmitted" })[job.phase];
  $("direct-status").textContent = reason ? t(reason).replace("{runtime}", String(job.runtime ?? "?"))
-  : t(phases[job.phase] || "directStopped");
+  : t(refundPhase || phases[job.phase] || "directStopped");
  $("direct-sign").hidden = job.phase !== "review";
  $("direct-preview").hidden = !job.preview;
  if (job.preview) {
   const quote = job.preview;
   const display = value => rawFlop(value) + " FLOP";
-  $("direct-preview").textContent = [
+  $("direct-preview").textContent = quote.action === "refund" ? [
+   t("directRefund") + " · computeChannel." + quote.method,
+   job.miner.name + " · " + job.miner.address,
+   t("directReserve") + "  " + display(quote.escrow),
+   t("directFee") + "  " + display(quote.fee),
+   t("directFeeCap") + "  " + display(quote.fee_cap),
+   quote.channel_id,
+  ].join("\n") : [
    job.miner.name + " · " + job.miner.address, job.miner.endpoint, quote.model + " · " + quote.precision,
    "Worker " + quote.worker_version + " · " + quote.duration_seconds + " s",
    t("responseLength") + "  " + quote.max_tokens,
